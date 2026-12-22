@@ -12,12 +12,11 @@ import type { Identity } from './identity'
 const repoMocks = vi.hoisted(() => ({
   applyRemoteRows: vi.fn(async () => ({ sessions: 0, sets: 0, bodyMetrics: 0 })),
   clearOutboxEntries: vi.fn(async () => undefined),
-  collectPendingRows: vi.fn(async () => ({
-    entryIds: ['sessions:s1'],
-    sessions: [{ id: 's1' }],
-    sets: [],
-    bodyMetrics: [],
-  })),
+  collectPendingRows: vi.fn(async () => [
+    { entryId: 'sessions:s1', createdAt: 1, table: 'sessions', id: 's1', json: '{"id":"s1"}', base: 0 },
+  ]),
+  applyRemoteState: vi.fn(async () => 0),
+  enqueueWholeLog: vi.fn(async () => undefined),
   getSyncState: vi.fn(async () => ({
     id: 'state' as const,
     lastServerSeq: 0,
@@ -101,7 +100,9 @@ describe('runSync', () => {
 
     // The outbox is cleared once, not once per round.
     expect(repoMocks.clearOutboxEntries).toHaveBeenCalledTimes(1)
-    expect(repoMocks.clearOutboxEntries).toHaveBeenCalledWith(['sessions:s1'])
+    expect(repoMocks.clearOutboxEntries).toHaveBeenCalledWith([
+      expect.objectContaining({ entryId: 'sessions:s1', createdAt: 1 }),
+    ])
 
     // `pushed` is the local count of rows handed over, not the server's
     // per-round echo of `received`, which would have summed to 1 anyway here

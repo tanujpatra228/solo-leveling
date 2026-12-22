@@ -8,8 +8,6 @@ import {
   generateHunterSecret,
   hunterIdFromSecret,
   identityFromLicenseKey,
-  pairingPayload,
-  parsePairingPayload,
 } from './identity'
 
 describe('the Hunter Secret', () => {
@@ -116,14 +114,5 @@ describe('pairing a second device', () => {
 
   it('refuses a malformed key', async () => {
     expect(await identityFromLicenseKey('nope')).toBeNull()
-  })
-
-  it('round-trips through the QR payload', () => {
-    const key = encodeLicenseKey(generateHunterSecret())
-    expect(parsePairingPayload(pairingPayload(key))).toBe(key)
-  })
-
-  it('ignores a QR code that is not a hunter licence', () => {
-    expect(parsePairingPayload('https://example.com')).toBeNull()
   })
 })

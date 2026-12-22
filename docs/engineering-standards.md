@@ -64,6 +64,10 @@ in the XP constants a recalculation instead of corrupted history.
 
 Corrections are new rows that supersede old ones, not edits.
 
+What is not log (profile, quests, gold, shadows, titles) changes in place. Every write to it goes
+through `repo.ts`, which queues the row, and it syncs by version rather than by append. A new table
+of that kind belongs in `ACCOUNT_TABLES`, or it is left behind when a hunter changes phones.
+
 ## 5. Repository pattern over Dexie
 
 React components never import Dexie or touch a table directly. They call functions in

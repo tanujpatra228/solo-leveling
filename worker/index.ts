@@ -21,6 +21,7 @@ import {
   RATE_MAX_REQUESTS,
   RATE_WINDOW_SECONDS,
   ROWS_PER_STATEMENT,
+  TRANSFER_TTL_MS,
 } from './limits'
 import { sendDailyQuestPush } from './push'
 
@@ -54,6 +55,24 @@ const RowSchema = z.object({
   json: z.string().min(2).max(MAX_PAYLOAD_BYTES),
 })
 
+/** Mirrors `ACCOUNT_TABLES` in `src/db/db.ts`; `limits.test.ts` holds them together. */
+export const STATE_KINDS = [
+  'profile',
+  'settings',
+  'progress',
+  'allocation',
+  'quests',
+  'shadows',
+  'titles',
+  'absences',
+] as const
+
+/** `base` is the version this device last saw: 0 for none, -1 to replace whatever is there. */
+const StateRowSchema = RowSchema.extend({
+  kind: z.enum(STATE_KINDS),
+  base: z.number().int().min(-1),
+})
+
 const SyncRequestSchema = z.object({
   since: z.number().int().nonnegative().default(0),
   changes: z
@@ -63,7 +82,18 @@ const SyncRequestSchema = z.object({
       bodyMetrics: z.array(RowSchema).default([]),
     })
     .default({ sessions: [], sets: [], bodyMetrics: [] }),
+  /** Absent from a client that predates account state, which is then sent none. */
+  state: z
+    .object({
+      since: z.number().int().nonnegative(),
+      rows: z.array(StateRowSchema).default([]),
+    })
+    .optional(),
 })
+
+const HexIdSchema = z.string().regex(/^[0-9a-f]{64}$/)
+const TransferSchema = z.object({ id: HexIdSchema, payload: z.string().min(1).max(500) })
+const ClaimSchema = z.object({ id: HexIdSchema })
 
 const SubscribeSchema = z.object({
   subscription: z.object({
@@ -117,6 +147,7 @@ const authGuard = createMiddleware<{ Bindings: Env; Variables: { hunterId: strin
 
 app.use('/api/sync', authGuard)
 app.use('/api/push/*', authGuard)
+app.use('/api/transfer', authGuard)
 
 /**
  * Fixed-window counter. A fixed window rather than a sliding one because it is
@@ -144,6 +175,12 @@ async function consumeRateLimit(db: D1Database, hunterId: string): Promise<boole
 
 type RowKind = 'session' | 'set' | 'bodyMetric'
 
+function chunks<T>(items: readonly T[]): T[][] {
+  const out: T[][] = []
+  for (let i = 0; i < items.length; i += ROWS_PER_STATEMENT) out.push(items.slice(i, i + ROWS_PER_STATEMENT))
+  return out
+}
+
 app.post('/api/sync', async (c) => {
   const hunterId = c.get('hunterId')
 
@@ -151,7 +188,8 @@ app.post('/api/sync', async (c) => {
   if (!parsed.success) {
     return c.json({ error: 'Malformed sync request.' }, 400)
   }
-  const { since, changes } = parsed.data
+  const { since, changes, state } = parsed.data
+  const stateRows = state?.rows ?? []
 
   const incoming: { kind: RowKind; row: { id: string; json: string } }[] = [
     ...changes.sessions.map((row) => ({ kind: 'session' as const, row })),
@@ -159,7 +197,7 @@ app.post('/api/sync', async (c) => {
     ...changes.bodyMetrics.map((row) => ({ kind: 'bodyMetric' as const, row })),
   ]
 
-  if (incoming.length > MAX_ROWS_PER_REQUEST) {
+  if (incoming.length + stateRows.length > MAX_ROWS_PER_REQUEST) {
     return c.json(
       {
         error: `Too many rows in one request. Send at most ${MAX_ROWS_PER_REQUEST}.`,
@@ -173,13 +211,16 @@ app.post('/api/sync', async (c) => {
   // only safe if every payload in D1 is well-formed JSON. Zod already bounded
   // the size and type of `json`; this confirms it actually parses, so a
   // malformed row can never wedge a future pull for this hunter. The parsed
-  // value itself is discarded — the Worker never looks inside a row.
-  for (const { row } of incoming) {
-    try {
-      JSON.parse(row.json)
-    } catch {
-      return c.json({ error: 'Malformed sync request.' }, 400)
+  // value is discarded, except for whether a session has ended.
+  const endedSessions: { id: string; json: string }[] = []
+  try {
+    for (const { kind, row } of incoming) {
+      const value = JSON.parse(row.json) as { endedAt?: unknown } | null
+      if (kind === 'session' && typeof value?.endedAt === 'number') endedSessions.push(row)
     }
+    for (const row of stateRows) JSON.parse(row.json)
+  } catch {
+    return c.json({ error: 'Malformed sync request.' }, 400)
   }
 
   const now = Date.now()
@@ -190,10 +231,23 @@ app.post('/api/sync', async (c) => {
     ).bind(hunterId, now, now),
   ]
 
+  // A session is the one log row that legitimately arrives twice, open and then
+  // ended. Dropping the stale copy lets the insert below store the finished one
+  // under a new sequence number, so devices that already pulled the open copy
+  // are sent the correction. An open copy never replaces anything.
+  for (const chunk of chunks(endedSessions)) {
+    const stale = chunk.map(() => '(row_id = ? AND payload <> ?)').join(' OR ')
+    statements.push(
+      c.env.DB.prepare(`DELETE FROM events WHERE hunter_id = ? AND kind = 'session' AND (${stale})`).bind(
+        hunterId,
+        ...chunk.flatMap((row) => [row.id, row.json]),
+      ),
+    )
+  }
+
   // Rows go in as multi-row statements so a couple of hundred rows costs a
   // handful of the 50 queries allowed per invocation rather than all of them.
-  for (let i = 0; i < incoming.length; i += ROWS_PER_STATEMENT) {
-    const chunk = incoming.slice(i, i + ROWS_PER_STATEMENT)
+  for (const chunk of chunks(incoming)) {
     const placeholders = chunk.map(() => '(?, ?, ?, ?, ?)').join(', ')
     const bindings: unknown[] = []
     for (const { kind, row } of chunk) {
@@ -205,6 +259,24 @@ app.post('/api/sync', async (c) => {
          VALUES ${placeholders}
          ON CONFLICT (hunter_id, kind, row_id) DO NOTHING`,
       ).bind(...bindings),
+    )
+  }
+
+  // Same shape for account state: remove the version this device last saw, then
+  // insert. If someone else has replaced it since, nothing is removed, the
+  // insert is ignored, and the pull below sends the winner back.
+  for (const chunk of chunks(stateRows)) {
+    const seen = chunk.map(({ base }) => `(kind = ? AND row_id = ?${base === -1 ? '' : ' AND seq = ?'})`).join(' OR ')
+    statements.push(
+      c.env.DB.prepare(`DELETE FROM account_state WHERE hunter_id = ? AND (${seen})`).bind(
+        hunterId,
+        ...chunk.flatMap(({ kind, id, base }) => (base === -1 ? [kind, id] : [kind, id, base])),
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO account_state (hunter_id, kind, row_id, payload, updated_at)
+         VALUES ${chunk.map(() => '(?, ?, ?, ?, ?)').join(', ')}
+         ON CONFLICT (hunter_id, kind, row_id) DO NOTHING`,
+      ).bind(...chunk.flatMap(({ kind, id, json }) => [hunterId, kind, id, json, now])),
     )
   }
 
@@ -248,13 +320,78 @@ app.post('/api/sync', async (c) => {
 
   const hasMore = truncated || (results?.length ?? 0) === MAX_ROWS_RETURNED
 
+  let stateBody = ''
+  if (state) {
+    const { results: found } = await c.env.DB.prepare(
+      `SELECT seq, kind, row_id, payload FROM account_state
+       WHERE hunter_id = ? AND seq > ?
+       ORDER BY seq ASC LIMIT ?`,
+    )
+      .bind(hunterId, state.since, MAX_ROWS_RETURNED)
+      .all<{ seq: number; kind: string; row_id: string; payload: string }>()
+
+    const out: string[] = []
+    let stateSeq = state.since
+    let stateTruncated = false
+    for (const row of found ?? []) {
+      if (responseBytes + row.payload.length > MAX_RESPONSE_BYTES) {
+        stateTruncated = true
+        break
+      }
+      out.push(`{"seq":${row.seq},"kind":"${row.kind}","id":${JSON.stringify(row.row_id)},"row":${row.payload}}`)
+      responseBytes += row.payload.length
+      stateSeq = row.seq
+    }
+    const stateHasMore = stateTruncated || (found?.length ?? 0) === MAX_ROWS_RETURNED
+    stateBody = `,"state":{"seq":${stateSeq},"hasMore":${stateHasMore},"rows":[${out.join(',')}]}`
+  }
+
   const body =
     `{"seq":${highestSeq},"received":${incoming.length},"hasMore":${hasMore},"rows":{` +
     `"sessions":[${sessions.join(',')}],` +
     `"sets":[${sets.join(',')}],` +
-    `"bodyMetrics":[${bodyMetrics.join(',')}]}}`
+    `"bodyMetrics":[${bodyMetrics.join(',')}]}${stateBody}}`
 
   return new Response(body, { headers: { 'content-type': 'application/json' } })
+})
+
+/* ------------------------------------------------------------------ */
+/* Moving an account to another device                                 */
+/* ------------------------------------------------------------------ */
+
+/** Stores the encrypted key behind a transfer QR, replacing this hunter's last one. */
+app.post('/api/transfer', async (c) => {
+  const parsed = TransferSchema.safeParse(await c.req.json().catch(() => null))
+  if (!parsed.success) return c.json({ error: 'Malformed transfer.' }, 400)
+
+  const expiresAt = Date.now() + TRANSFER_TTL_MS
+  await c.env.DB.prepare(
+    `INSERT INTO transfers (hunter_id, id, payload, expires_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT (hunter_id) DO UPDATE SET
+       id = excluded.id, payload = excluded.payload, expires_at = excluded.expires_at`,
+  )
+    .bind(c.get('hunterId'), parsed.data.id, parsed.data.payload, expiresAt)
+    .run()
+
+  return c.json({ expiresAt })
+})
+
+/**
+ * Hands the encrypted key over once. Unauthenticated because the caller has no
+ * account yet; the id is 256 bits derived from the QR, so knowing it is the
+ * proof, and what comes back is useless without the rest of the QR.
+ */
+app.post('/api/transfer/claim', async (c) => {
+  const parsed = ClaimSchema.safeParse(await c.req.json().catch(() => null))
+  if (!parsed.success) return c.json({ error: 'Malformed claim.' }, 400)
+
+  const row = await c.env.DB.prepare(`DELETE FROM transfers WHERE id = ? RETURNING payload, expires_at`)
+    .bind(parsed.data.id)
+    .first<{ payload: string; expires_at: number }>()
+  if (!row || row.expires_at < Date.now()) {
+    return c.json({ error: 'This code has expired or was already used.' }, 410)
+  }
+  return c.json({ payload: row.payload })
 })
 
 /* ------------------------------------------------------------------ */
@@ -313,6 +450,8 @@ app.post('/api/forget-me', async (c) => {
 
   await c.env.DB.batch([
     c.env.DB.prepare(`DELETE FROM events WHERE hunter_id = ?`).bind(hunterId),
+    c.env.DB.prepare(`DELETE FROM account_state WHERE hunter_id = ?`).bind(hunterId),
+    c.env.DB.prepare(`DELETE FROM transfers WHERE hunter_id = ?`).bind(hunterId),
     c.env.DB.prepare(`DELETE FROM push_subscriptions WHERE hunter_id = ?`).bind(hunterId),
     c.env.DB.prepare(`DELETE FROM rate_limits WHERE hunter_id = ?`).bind(hunterId),
     c.env.DB.prepare(`DELETE FROM hunters WHERE hunter_id = ?`).bind(hunterId),

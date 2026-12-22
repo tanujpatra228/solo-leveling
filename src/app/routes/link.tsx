@@ -7,12 +7,13 @@
  */
 import { useState } from 'react'
 import { createRoute } from '@tanstack/react-router'
-import { LicenseKeyQr } from '../../components/LicenseKeyQr'
 import { QrScanner } from '../../components/QrScanner'
 import { SystemPanel } from '../../components/SystemPanel'
 import { SystemWindow } from '../../components/SystemWindow'
+import { TransferQr } from '../../components/TransferQr'
+import { PRIMARY_BUTTON } from '../../components/buttonStyles'
 import { isInstalled, isIOS } from '../../platform/capabilities'
-import { formatLicenseKey, pairingPayload } from '../../sync/identity'
+import { formatLicenseKey } from '../../sync/identity'
 import type { SyncStatus } from '../state'
 import { useApp } from '../state'
 import { useInstallPrompt } from '../useInstallPrompt'
@@ -51,11 +52,15 @@ function LinkScreen() {
   const updateSettings = useApp((s) => s.updateSettings)
   const syncNow = useApp((s) => s.syncNow)
   const forgetMirror = useApp((s) => s.forgetMirror)
-  const pairWithScannedKey = useApp((s) => s.pairWithScannedKey)
+  const requestPairing = useApp((s) => s.requestPairing)
+  const startTransfer = useApp((s) => s.startTransfer)
   const [forgetting, setForgetting] = useState(false)
   const [forgotten, setForgotten] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [pairMessage, setPairMessage] = useState<string | null>(null)
+  const [transfer, setTransfer] = useState<
+    { step: 'idle' } | { step: 'uploading' } | { step: 'ready'; url: string; until: number } | { step: 'failed'; message: string }
+  >({ step: 'idle' })
   const { available: installAvailable, install } = useInstallPrompt()
 
   // Always set by the time this route is reachable — `load()` mints it
@@ -63,7 +68,19 @@ function LinkScreen() {
   if (!identity) return null
 
   async function toggleSync() {
-    await updateSettings({ syncEnabled: !settings.syncEnabled })
+    const syncEnabled = !settings.syncEnabled
+    await updateSettings({ syncEnabled })
+    if (syncEnabled) syncNow()
+  }
+
+  async function showTransferCode() {
+    setTransfer({ step: 'uploading' })
+    const result = await startTransfer()
+    setTransfer(
+      result.ok
+        ? { step: 'ready', url: result.url, until: result.expiresAt }
+        : { step: 'failed', message: result.message },
+    )
   }
 
   async function forget() {
@@ -80,16 +97,11 @@ function LinkScreen() {
     setForgotten(ok)
   }
 
-  async function handleScanned(rawValue: string) {
+  function handleScanned(rawValue: string) {
     setScanning(false)
-    const confirmed = window.confirm(
-      'Pair this device to that key? This device switches to syncing as that hunter. Nothing ' +
-        'already logged here is deleted — once sync runs, it joins that hunter’s history too.',
-    )
-    if (!confirmed) return
-
-    const result = await pairWithScannedKey(rawValue)
-    setPairMessage(result.message)
+    if (!requestPairing(rawValue)) {
+      setPairMessage('That is not a transfer code. On your other phone, open Link and tap “Move to another phone”.')
+    }
   }
 
   return (
@@ -103,15 +115,37 @@ function LinkScreen() {
         </p>
       </SystemWindow>
 
+      <SystemWindow title="Move to another phone" index={1}>
+        {transfer.step === 'ready' ? (
+          <div className="flex flex-col gap-3 text-center">
+            <TransferQr payload={transfer.url} />
+            <p className="text-sm text-ink">Scan this with the other phone’s normal camera and open the link.</p>
+            <p className="text-xs text-ink-faint">
+              Your whole account opens there, ready to use. The code works once, until{' '}
+              {new Date(transfer.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. Anyone who
+              scans it gets your account, so do not share a photo of it.
+            </p>
+          </div>
+        ) : (
+          <p className="text-xs text-ink-soft">
+            Uploads your account, then shows a code to scan with the new phone’s camera. This turns sync on, so both
+            phones stay up to date afterwards.
+          </p>
+        )}
+        {transfer.step === 'failed' ? <p className="mt-3 text-xs text-danger">{transfer.message}</p> : null}
+        <button
+          type="button"
+          disabled={transfer.step === 'uploading'}
+          onClick={() => void showTransferCode()}
+          className={`mt-3 ${PRIMARY_BUTTON}`}
+        >
+          {transfer.step === 'uploading' ? 'Uploading…' : transfer.step === 'ready' ? 'New code' : 'Show the code'}
+        </button>
+      </SystemWindow>
+
       <SystemWindow title="Hunter License Key" index={1}>
         <p className="text-center font-system text-lg tracking-[0.15em] text-system">
           {formatLicenseKey(identity.licenseKey)}
-        </p>
-        <div className="mt-3">
-          <LicenseKeyQr payload={pairingPayload(identity.licenseKey)} />
-        </div>
-        <p className="mt-3 text-center text-xs text-ink-faint">
-          Scan this on a second device to pair it to the same log.
         </p>
       </SystemWindow>
 
@@ -200,13 +234,13 @@ function LinkScreen() {
         </SystemPanel>
       </SystemWindow>
 
-      <SystemWindow title="Pair a second device" index={5}>
+      <SystemWindow title="Scan from this phone" index={5}>
         <SystemPanel className="flex flex-col gap-2">
           <p className="text-xs text-ink-soft">
-            Scan another device's Hunter License Key to sync this one to the same hunter.
+            If the camera app will not open the link, scan the other phone’s code here instead.
           </p>
           {scanning ? (
-            <QrScanner onDecode={(v) => void handleScanned(v)} onCancel={() => setScanning(false)} />
+            <QrScanner onDecode={handleScanned} onCancel={() => setScanning(false)} />
           ) : (
             <button
               type="button"
@@ -216,7 +250,7 @@ function LinkScreen() {
               }}
               className="self-start rounded border border-panel-edge px-3 py-1.5 font-system text-[10px] text-ink-faint uppercase"
             >
-              Scan a key
+              Scan a code
             </button>
           )}
           {pairMessage ? <p className="text-xs text-ink-soft">{pairMessage}</p> : null}

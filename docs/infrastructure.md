@@ -72,7 +72,7 @@ margin that absorbs a bug, a retry loop, or a leaked licence key before it becom
 | Requests | 100,000/day | 300/day client-side cap (M6) | ~50/day | Hard-fails, no bill |
 | CPU per invocation | **10 ms** | design target 3 ms | **P50 3.08 ms, P99 10.82 ms — measured 2026-09-06** | Request killed |
 | External (`fetch()`) subrequests per invocation | **50** | — | 0 (the Worker makes no outbound `fetch()` calls) | Request fails |
-| Internal-service (D1/KV/R2) subrequests per invocation | **1,000** | 16 | 4–16 (D1 statements; cron run: 12) | Request fails |
+| Internal-service (D1/KV/R2) subrequests per invocation | **1,000** | 32 | 4–32 (D1 statements; cron run: 12) | Request fails |
 | Memory per isolate | 128 MB, **shared across concurrent requests** | never buffer >64 KB | streaming | Isolate recycled |
 | Script size | 3 MB gzipped | 1 MB gzipped | **94.76 KiB measured** | Deploy rejected |
 | Global scope startup | 1 second | — | trivial | Deploy rejected |
@@ -130,7 +130,7 @@ than fetched so rank works offline on first run; at under half budget there is n
 | Rows written | 100,000/day | none needed | ~100/day |
 | Rows read | 5,000,000/day | none needed | a few thousand/day |
 | Storage | 500 MB per database, 5 GB per account | 100 MB | ~12 MB after four years |
-| Queries per invocation | **50** | 16 | 4–16 |
+| Queries per invocation | **50** | 32 | 4–32 |
 | **Bound parameters per query** | **100** | **80** | 80 |
 | Max SQL statement | 100 KB | ~65 KB (16 rows × 4 KB + overhead) | ~5 KB |
 | Max row size | 2 MB | 4 KB per payload (`MAX_PAYLOAD_BYTES`) | ~250 bytes |
@@ -237,19 +237,36 @@ Concretely:
 
 ### Sync
 
-Only the immutable event log crosses the network: sessions, sets, and body metrics. These are
-append-only and never edited, so conflicts are close to impossible. A correction is a new row that
-supersedes an old one, not an update.
+Two things cross the network.
+
+**The log**: sessions, sets, and body metrics. Append-only, so conflicts are close to impossible. A
+correction is a new row that supersedes an old one, not an update. A session is sent only once it has
+ended, and a finished copy replaces an open one an older app version mirrored.
+
+**The rest of the account**: profile, settings, progress (gold, tower), allocation, quests, shadows,
+titles, absences. These change in place, so each row carries the version (`seq`) it replaces and the
+server refuses a stale one, sending back the winner. A phone unused for a month therefore cannot
+overwrite the account. Shared only after a transfer QR has been shown or used on the device.
 
 `PlayerState` — level, XP, stats, rank, fatigue — is **never synced**. Each device recomputes it
 from the log. Storing it server-side would create a second truth that could disagree with the log.
 
 ```
 POST /api/sync
-  { since: <seq>, changes: [ { kind, id, json } ] }
-    -> stores each json string verbatim, deduped on (hunter, kind, id)
-    -> returns rows with seq > since, as { seq, kind, json }
+  { since, changes: { sessions, sets, bodyMetrics: [ { id, json } ] },
+    state?: { since, rows: [ { kind, id, json, base } ] } }
+    -> { seq, hasMore, rows, state?: { seq, hasMore, rows: [ { seq, kind, id, row } ] } }
 ```
+
+### Moving to another phone
+
+Link → Move to another phone uploads everything, then shows a QR that is a link
+(`/#pair=<code>`), so an ordinary camera opens it. The new phone downloads the whole account, stores
+it in one transaction, and lands on the Status Window. No intro, no Awakening Test.
+
+The code is not the Hunter License Key, because links stay in browser and camera history. Its
+SHA-512 gives an id and an AES key; the server holds the secret encrypted under that key for ten
+minutes, and hands it over once (`/api/transfer`, `/api/transfer/claim`, table `transfers`).
 
 The client keeps an outbox table so log rows stay genuinely immutable rather than carrying a
 "synced" flag.
@@ -259,7 +276,7 @@ The client keeps an outbox table so log rows stay genuinely immutable rather tha
 No accounts, no login screen. The client generates a random secret on first launch. The server
 stores only its SHA-256 and scopes every row to that. The secret travels only as a bearer token.
 The Hunter License Key is that secret in Crockford base32, 24 characters, which is what the user
-saves and what pairs a second device.
+saves. A second device receives it through a transfer code, above.
 
 Losing the key means losing the mirror. The interface has to say so before it becomes a surprise.
 
@@ -295,7 +312,8 @@ pnpm run cf:migrate:remote
 pnpm run deploy
 ```
 
-After that, GitHub Actions deploys on every push to `main`. It needs two repository secrets,
+After that, GitHub Actions deploys on every push to `main`, applying any new D1 migration first.
+Migrations must therefore work with the Worker version already live. It needs two repository secrets,
 `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. The token needs Workers Scripts: Edit, D1: Edit, and
 Account Settings: Read. It does not need R2 or KV permissions.
 

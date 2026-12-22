@@ -10,7 +10,20 @@
  */
 import * as z from 'zod'
 import type { Table } from 'dexie'
-import { db, type Allocation, type DeclaredAbsence, type Progress, type SyncState } from './db'
+import {
+  ACCOUNT_TABLES,
+  AllocationSchema,
+  DeclaredAbsenceSchema,
+  FORCE_VERSION,
+  ProgressSchema,
+  db,
+  type AccountTable,
+  type Allocation,
+  type DeclaredAbsence,
+  type OutboxEntry,
+  type Progress,
+  type SyncState,
+} from './db'
 import { LEGACY_SEED_ROUTINES_CST, SEED_EXERCISES, SEED_ROUTINES, SEED_ROUTINES_BODYWEIGHT } from './seed'
 import { createIdentity, identityFromSecret, type Identity } from '../sync/identity'
 import {
@@ -23,6 +36,7 @@ import {
   SetLogSchema,
   SettingsSchema,
   ShadowSchema,
+  TitleSchema,
   type BodyMetric,
   type Equipment,
   type Exercise,
@@ -245,16 +259,6 @@ export async function ensureIdentity(): Promise<Identity> {
   return identity
 }
 
-/**
- * Overwrites this device's Hunter Secret with one scanned from another
- * device, for pairing (M6 commit 5). Deliberately distinct from
- * `ensureIdentity`: this replaces an existing secret rather than only
- * minting one when none exists.
- */
-export async function adoptIdentity(secret: Uint8Array): Promise<void> {
-  await db.identity.put({ id: 'self', secret, createdAt: Date.now() })
-}
-
 /** Abandons the mirror identity. Distinct from `wipeEverything`, on purpose. */
 export async function forgetIdentity(): Promise<void> {
   await db.identity.delete('self')
@@ -356,31 +360,35 @@ export async function getSyncState(): Promise<SyncState> {
 /* Writes                                                             */
 /* ------------------------------------------------------------------ */
 
-/** Queues a log row for the mirror. Never blocks the write that produced it. */
-async function enqueue(table: 'sessions' | 'sets' | 'bodyMetrics', rowId: string): Promise<void> {
+/** Queues a row for the mirror. Never blocks the write that produced it. */
+async function enqueue(table: OutboxEntry['table'], rowId: string): Promise<void> {
   await db.outbox.put({ id: `${table}:${rowId}`, table, rowId, createdAt: Date.now() })
 }
 
 export async function saveProfile(profile: Profile): Promise<void> {
   await db.profile.put(ProfileSchema.parse(profile))
+  await enqueue('profile', profile.id)
 }
 
 export async function saveSettings(patch: Partial<Settings>): Promise<Settings> {
   const current = await getSettings()
   const next = SettingsSchema.parse({ ...current, ...patch, id: 'settings', updatedAt: Date.now() })
   await db.settings.put(next)
+  await enqueue('settings', next.id)
   return next
 }
 
 export async function saveAllocation(allocated: StatBlock): Promise<void> {
   const row: Allocation = { id: 'state', allocated, updatedAt: Date.now() }
   await db.allocation.put(row)
+  await enqueue('allocation', row.id)
 }
 
 export async function updateProgress(patch: Partial<Omit<Progress, 'id'>>): Promise<Progress> {
   const current = await getProgress()
   const next: Progress = { ...current, ...patch, id: 'state', updatedAt: Date.now() }
   await db.progress.put(next)
+  await enqueue('progress', next.id)
   return next
 }
 
@@ -525,22 +533,27 @@ export async function addBodyMetric(input: {
 
 export async function putQuest(quest: QuestLog): Promise<void> {
   await db.quests.put(QuestLogSchema.parse(quest))
+  await enqueue('quests', quest.id)
 }
 
 export async function setQuestStatus(id: string, status: QuestLog['status']): Promise<void> {
   await db.quests.update(id, { status })
+  await enqueue('quests', id)
 }
 
 export async function addShadow(shadow: Shadow): Promise<void> {
   await db.shadows.put(ShadowSchema.parse(shadow))
+  await enqueue('shadows', shadow.id)
 }
 
 export async function setShadowActive(id: string, active: boolean): Promise<void> {
   await db.shadows.update(id, { active })
+  await enqueue('shadows', id)
 }
 
 export async function addTitle(title: Title): Promise<void> {
   await db.titles.put(title)
+  await enqueue('titles', title.id)
 }
 
 export async function putPersonalRecord(record: PersonalRecord): Promise<void> {
@@ -552,6 +565,7 @@ export async function declareAbsence(
   reason: 'illness' | 'travel',
 ): Promise<void> {
   await db.absences.put({ dayKey, reason, declaredAt: Date.now() })
+  await enqueue('absences', dayKey)
 }
 
 export async function undeclareAbsence(dayKey: string): Promise<void> {
@@ -562,12 +576,16 @@ export async function undeclareAbsence(dayKey: string): Promise<void> {
 /* Sync plumbing                                                      */
 /* ------------------------------------------------------------------ */
 
-export async function getOutbox(limit = 500) {
-  return db.outbox.orderBy('createdAt').limit(limit).toArray()
-}
-
-export async function clearOutboxEntries(ids: readonly string[]): Promise<void> {
-  await db.outbox.bulkDelete([...ids])
+/**
+ * Clears entries the server has acknowledged. One re-queued since it was read
+ * describes a newer version of the row, so it stays.
+ */
+export async function clearOutboxEntries(sent: readonly { entryId: string; createdAt: number }[]): Promise<void> {
+  await db.transaction('rw', db.outbox, async () => {
+    const current = await db.outbox.bulkGet(sent.map((row) => row.entryId))
+    const done = sent.filter((row, i) => current[i]?.createdAt === row.createdAt)
+    await db.outbox.bulkDelete(done.map((row) => row.entryId))
+  })
 }
 
 export async function saveSyncState(patch: Partial<Omit<SyncState, 'id'>>): Promise<SyncState> {
@@ -577,17 +595,33 @@ export async function saveSyncState(patch: Partial<Omit<SyncState, 'id'>>): Prom
   return next
 }
 
+interface LogRows {
+  sessions: unknown[]
+  sets: unknown[]
+  bodyMetrics: unknown[]
+}
+
+/** An account row as the server sends it: the payload plus the version it is now at. */
+export interface RemoteStateRow {
+  seq: number
+  kind: AccountTable
+  id: string
+  row: unknown
+}
+
 /**
- * Applies rows pulled from the mirror. Uses `put` rather than `add` so a row
- * this device already has is simply overwritten with an identical copy, which
- * makes the pull idempotent.
+ * Applies log rows pulled from the mirror. Uses `put` rather than `add` so a
+ * row this device already has is simply overwritten with an identical copy,
+ * which makes the pull idempotent.
+ *
+ * An open session is dropped: it is either in progress on another device or a
+ * copy an older version mirrored before the gate ended, and storing it here
+ * would leave this device with a gate nobody can finish.
  */
-export async function applyRemoteRows(rows: {
-  sessions?: unknown[]
-  sets?: unknown[]
-  bodyMetrics?: unknown[]
-}): Promise<{ sessions: number; sets: number; bodyMetrics: number }> {
-  const sessions = parseAll(SessionLogSchema, rows.sessions ?? [], 'remote session')
+export async function applyRemoteRows(
+  rows: Partial<LogRows>,
+): Promise<{ sessions: number; sets: number; bodyMetrics: number }> {
+  const sessions = parseAll(SessionLogSchema, rows.sessions ?? [], 'remote session').filter((s) => s.endedAt !== null)
   const sets = parseAll(SetLogSchema, rows.sets ?? [], 'remote set')
   const bodyMetrics = parseAll(BodyMetricSchema, rows.bodyMetrics ?? [], 'remote body metric')
 
@@ -600,30 +634,187 @@ export async function applyRemoteRows(rows: {
   return { sessions: sessions.length, sets: sets.length, bodyMetrics: bodyMetrics.length }
 }
 
-/** Rows the mirror has not seen yet, resolved from the outbox. */
-export async function collectPendingRows(): Promise<{
-  entryIds: string[]
-  sessions: SessionLog[]
-  sets: SetLog[]
-  bodyMetrics: BodyMetric[]
-}> {
-  const entries = await getOutbox()
-  const sessionIds = entries.filter((e) => e.table === 'sessions').map((e) => e.rowId)
-  const setIds = entries.filter((e) => e.table === 'sets').map((e) => e.rowId)
-  const metricIds = entries.filter((e) => e.table === 'bodyMetrics').map((e) => e.rowId)
+const ACCOUNT_SCHEMAS: Record<AccountTable, z.ZodType> = {
+  profile: ProfileSchema,
+  settings: SettingsSchema,
+  progress: ProgressSchema,
+  allocation: AllocationSchema,
+  quests: QuestLogSchema,
+  shadows: ShadowSchema,
+  titles: TitleSchema,
+  absences: DeclaredAbsenceSchema,
+}
 
-  const [sessions, sets, bodyMetrics] = await Promise.all([
-    db.sessions.bulkGet(sessionIds),
-    db.sets.bulkGet(setIds),
-    db.bodyMetrics.bulkGet(metricIds),
-  ])
+/** Their row types differ, and every use here is by primary key. */
+const accountTable = (name: AccountTable): Table<any, string> => db[name] as unknown as Table<any, string>
 
-  return {
-    entryIds: entries.map((e) => e.id),
-    sessions: sessions.filter((row): row is SessionLog => row !== undefined),
-    sets: sets.filter((row): row is SetLog => row !== undefined),
-    bodyMetrics: bodyMetrics.filter((row): row is BodyMetric => row !== undefined),
+/** Writes one account row, keeping the settings that describe this device rather than the hunter. */
+async function putAccountRow(kind: AccountTable, row: unknown): Promise<boolean> {
+  const parsed = ACCOUNT_SCHEMAS[kind].safeParse(row)
+  if (!parsed.success) return false
+  if (kind !== 'settings') {
+    await accountTable(kind).put(parsed.data)
+    return true
   }
+  const here = await getSettings()
+  await db.settings.put({
+    ...(parsed.data as Settings),
+    syncEnabled: here.syncEnabled,
+    pushEnabled: here.pushEnabled,
+    installPromptDismissedAt: here.installPromptDismissedAt,
+    installNudgeSeen: here.installNudgeSeen,
+  })
+  return true
+}
+
+/**
+ * Applies account rows pulled from the mirror. The server only sends a row
+ * newer than this device's cursor, so it wins over a local change that has not
+ * been accepted: that change was made to a version that no longer exists.
+ *
+ * `sent` is what this run just pushed. A row coming back unchanged is the
+ * acknowledgement of our own write, so only its version is recorded and any
+ * change made while the request was in flight is left queued.
+ */
+export async function applyRemoteState(
+  rows: readonly RemoteStateRow[],
+  sent: ReadonlyMap<string, string>,
+): Promise<number> {
+  let applied = 0
+  await db.transaction('rw', [...ACCOUNT_TABLES.map(accountTable), db.outbox, db.stateVersions], async () => {
+    for (const { seq, kind, id, row } of rows) {
+      const key = `${kind}:${id}`
+      const known = (await db.stateVersions.get(key))?.seq ?? 0
+      if (seq <= known) continue
+      if (sent.get(key) === JSON.stringify(row)) {
+        await db.stateVersions.put({ id: key, seq })
+        continue
+      }
+      // Marked to replace the server's copy, in a batch still to be sent.
+      if (known === FORCE_VERSION && !sent.has(key)) continue
+      if (!(await putAccountRow(kind, row))) continue
+      await db.stateVersions.put({ id: key, seq })
+      await db.outbox.delete(key)
+      applied += 1
+    }
+  })
+  return applied
+}
+
+/** One row waiting to go up, serialised once so what was sent can be recognised when it returns. */
+export interface PendingRow {
+  entryId: string
+  createdAt: number
+  table: OutboxEntry['table']
+  id: string
+  json: string
+  /** The version being replaced. Only meaningful for account rows. */
+  base: number
+}
+
+/**
+ * Everything the mirror has not seen. An open session waits, with its sets,
+ * until the gate ends: a row is not a result until it is complete (rule 15),
+ * and an abandoned gate then never reaches the mirror at all.
+ */
+export async function collectPendingRows(includeAccount: boolean): Promise<PendingRow[]> {
+  const entries = await db.outbox.orderBy('createdAt').toArray()
+  const openIds = new Set((await db.sessions.filter((s) => s.endedAt === null).toArray()).map((s) => s.id))
+  const versions = new Map((await db.stateVersions.toArray()).map((v) => [v.id, v.seq]))
+
+  const pending: PendingRow[] = []
+  for (const table of ['sessions', 'sets', 'bodyMetrics', ...(includeAccount ? ACCOUNT_TABLES : [])] as const) {
+    const mine = entries.filter((entry) => entry.table === table)
+    const rows = await (db[table] as unknown as Table<any, string>).bulkGet(mine.map((entry) => entry.rowId))
+    rows.forEach((row, i) => {
+      const entry = mine[i]!
+      if (!row || openIds.has(table === 'sessions' ? row.id : row.sessionId)) return
+      pending.push({
+        entryId: entry.id,
+        createdAt: entry.createdAt,
+        table,
+        id: entry.rowId,
+        json: JSON.stringify(row),
+        base: versions.get(entry.id) ?? 0,
+      })
+    })
+  }
+  return pending
+}
+
+async function enqueueAll(table: OutboxEntry['table'], ids: readonly string[]): Promise<void> {
+  const createdAt = Date.now()
+  await db.outbox.bulkPut(ids.map((rowId) => ({ id: `${table}:${rowId}`, table, rowId, createdAt })))
+}
+
+/** Queues the whole log again. The mirror ignores what it already holds correctly. */
+export async function enqueueWholeLog(): Promise<void> {
+  for (const table of ['sessions', 'sets', 'bodyMetrics'] as const) {
+    await enqueueAll(table, (await db[table].toCollection().primaryKeys()) as string[])
+  }
+}
+
+/**
+ * Makes this device the source of the account: everything on it is queued, and
+ * its account rows replace whatever the mirror holds. Only for a device that is
+ * not already sharing its account, which is what stops a stale one doing it.
+ */
+export async function shareWholeAccount(): Promise<void> {
+  await enqueueWholeLog()
+  for (const table of ACCOUNT_TABLES) {
+    const ids = await accountTable(table).toCollection().primaryKeys()
+    await enqueueAll(table, ids)
+    await db.stateVersions.bulkPut(ids.map((id) => ({ id: `${table}:${id}`, seq: FORCE_VERSION })))
+  }
+  await saveSyncState({ accountLinked: true, logResent: true })
+}
+
+/**
+ * Turns this device into the downloaded account, in one transaction so a
+ * failure part-way leaves it exactly as it was. Workouts already logged here
+ * are kept and queued to join the account. Everything else is replaced.
+ */
+export async function adoptAccount(account: {
+  identity: Identity
+  log: LogRows
+  state: readonly RemoteStateRow[]
+  lastServerSeq: number
+  lastStateSeq: number
+}): Promise<void> {
+  const hasState = account.state.length > 0
+  await db.transaction('rw', db.tables, async () => {
+    await enqueueWholeLog()
+    await applyRemoteRows(account.log)
+    await db.outbox.where('id').anyOf(logEntryIds(account.log)).delete()
+
+    await db.stateVersions.clear()
+    if (hasState) {
+      await db.outbox.filter((entry) => (ACCOUNT_TABLES as readonly string[]).includes(entry.table)).delete()
+      for (const table of ACCOUNT_TABLES) if (table !== 'settings') await accountTable(table).clear()
+      await applyRemoteState(account.state, new Map())
+    }
+
+    await db.settings.put({ ...(await getSettings()), syncEnabled: true, updatedAt: Date.now() })
+    await db.identity.put({ id: 'self', secret: account.identity.secret, createdAt: Date.now() })
+    await saveSyncState({
+      hunterId: account.identity.hunterId,
+      lastServerSeq: account.lastServerSeq,
+      lastStateSeq: account.lastStateSeq,
+      lastSyncedAt: Date.now(),
+      lastError: null,
+      accountLinked: hasState,
+      logResent: true,
+    })
+  })
+}
+
+function logEntryIds(log: LogRows): string[] {
+  // An open copy is not what the account should keep, so a finished one here still goes up.
+  return (['sessions', 'sets', 'bodyMetrics'] as const).flatMap((table) =>
+    (log[table] as { id?: string; endedAt?: number | null }[])
+      .filter((row) => row.endedAt !== null)
+      .map((row) => `${table}:${row.id}`),
+  )
 }
 
 /**
@@ -655,6 +846,7 @@ export async function wipeEverything(options?: { forgetIdentity?: boolean }): Pr
     db.absences,
     db.outbox,
     db.syncState,
+    db.stateVersions,
   ]
   if (options?.forgetIdentity) tables.push(db.identity)
 
@@ -676,6 +868,7 @@ export async function wipeEverything(options?: { forgetIdentity?: boolean }): Pr
       db.absences.clear(),
       db.outbox.clear(),
       db.syncState.clear(),
+      db.stateVersions.clear(),
       ...(options?.forgetIdentity ? [db.identity.clear()] : []),
     ])
   })

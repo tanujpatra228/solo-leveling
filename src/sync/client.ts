@@ -7,19 +7,25 @@
  * surfaced as errors, and the app is fully functional with this module never
  * succeeding once.
  *
- * Only the immutable event log is synchronised. Derived state is recomputed on
- * each device, and settings are last-write-wins and handled separately, so
- * conflicts are close to impossible by construction.
+ * Two things travel. The log is append-only, so it hardly conflicts. The rest
+ * of the account (profile, quests, gold and so on) changes in place, so each
+ * row goes up with the version it replaces and the server refuses a stale one.
+ * It is only shared once a transfer QR has been shown or used on this device.
+ * Level, XP, stats and rank are never sent: each device recomputes them.
  */
 import * as z from 'zod'
 import {
   applyRemoteRows,
+  applyRemoteState,
   clearOutboxEntries,
   collectPendingRows,
+  enqueueWholeLog,
   getSyncState,
   saveSyncState,
+  type PendingRow,
+  type RemoteStateRow,
 } from '../db/repo'
-import type { SyncState } from '../db/db'
+import { ACCOUNT_TABLES, type SyncState } from '../db/db'
 import { toDayKey } from '../domain/time'
 import type { Identity } from './identity'
 
@@ -53,7 +59,22 @@ const SyncResponseSchema = z.object({
     bodyMetrics: z.array(z.unknown()).default([]),
   }),
   hasMore: z.boolean().default(false),
+  state: z
+    .object({
+      seq: z.number().int().nonnegative(),
+      hasMore: z.boolean(),
+      rows: z.array(
+        z.object({
+          seq: z.number().int().positive(),
+          kind: z.enum(ACCOUNT_TABLES),
+          id: z.string(),
+          row: z.unknown(),
+        }),
+      ),
+    })
+    .optional(),
 })
+type SyncResponse = z.infer<typeof SyncResponseSchema>
 
 export interface SyncOutcome {
   ok: boolean
@@ -70,21 +91,69 @@ function chunk<T>(items: readonly T[], size: number): T[][] {
   return out
 }
 
-/** Reused for every round that is pulling only, so nothing is re-sent. */
-const EMPTY_CHANGES = { sessions: [], sets: [], bodyMetrics: [] } as const
+type Exchange = { ok: true; data: SyncResponse } | { ok: false; message: string; lastError: string }
+
+async function exchange(identity: Identity, baseUrl: string, body: unknown): Promise<Exchange> {
+  const response = await fetch(`${baseUrl}/api/sync`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${identity.licenseKey}`,
+    },
+    body: JSON.stringify(body),
+  })
+  const failed = (lastError: string, message = lastError): Exchange => ({ ok: false, message, lastError })
+  if (response.status === 401) return failed('The mirror rejected this Hunter License Key.')
+  if (response.status === 429) return failed('Rate limited by the mirror.', 'Rate limited. Will retry later.')
+  if (!response.ok) return failed(`Mirror returned ${response.status}.`, `The mirror returned ${response.status}.`)
+
+  const parsed = SyncResponseSchema.safeParse(await response.json())
+  if (!parsed.success) return failed('Unreadable response from the mirror.', 'The mirror sent something unreadable.')
+  return { ok: true, data: parsed.data }
+}
+
+/** What one batch of pending rows looks like on the wire. */
+function toWire(rows: readonly PendingRow[]) {
+  const log = (table: PendingRow['table']) =>
+    rows.filter((row) => row.table === table).map(({ id, json }) => ({ id, json }))
+  return {
+    changes: { sessions: log('sessions'), sets: log('sets'), bodyMetrics: log('bodyMetrics') },
+    state: rows
+      .filter((row) => (ACCOUNT_TABLES as readonly string[]).includes(row.table))
+      .map(({ table, id, json, base }) => ({ kind: table, id, json, base })),
+  }
+}
+
+let lastRun: Promise<unknown> = Promise.resolve()
+
+/** Runs `work` once any sync in progress is done, and holds later ones back until it finishes. */
+export function whileNotSyncing<T>(work: () => Promise<T>): Promise<T> {
+  const run = lastRun.then(work)
+  lastRun = run.catch(() => undefined)
+  return run
+}
 
 /**
- * One sync run: push whatever is in the outbox, then pull anything newer than
- * the stored cursor. Returns an outcome rather than throwing, because a failed
+ * One sync run: push everything waiting, then pull anything newer than the
+ * stored cursors. Returns an outcome rather than throwing, because a failed
  * sync is a normal state in a gym basement and not an exceptional one.
+ *
+ * Runs queue behind each other. Two at once would push the same rows from the
+ * same version and each read the other's write as a conflict.
  */
-export async function runSync(identity: Identity, baseUrl = ''): Promise<SyncOutcome> {
+export function runSync(identity: Identity, baseUrl = ''): Promise<SyncOutcome> {
+  return whileNotSyncing(() => syncOnce(identity, baseUrl))
+}
+
+async function syncOnce(identity: Identity, baseUrl: string): Promise<SyncOutcome> {
   if (!navigator.onLine) {
     return { ok: false, pushed: 0, pulled: 0, seq: 0, message: 'Offline. The mirror will catch up later.' }
   }
 
   const state = await getSyncState()
+  const linked = state.accountLinked ?? false
   let since = state.lastServerSeq
+  let stateSince = state.lastStateSeq ?? 0
   let pushed = 0
   let pulled = 0
 
@@ -99,21 +168,16 @@ export async function runSync(identity: Identity, baseUrl = ''): Promise<SyncOut
     saveSyncState({ ...patch, requestsToday: requestsUsed, requestsDayKey: todayKey })
 
   try {
-    const pending = await collectPendingRows()
+    if (!state.logResent) {
+      await enqueueWholeLog()
+      await saveSyncState({ logResent: true })
+    }
 
-    // The outbox may hold more than one request's worth, so the rows are sent
-    // in batches and each batch's entries are cleared only once the server has
-    // acknowledged them.
-    const batches = buildBatches(pending)
-
-    for (const batch of batches.length > 0 ? batches : [null]) {
+    const batches = chunk(await collectPendingRows(linked), MAX_ROWS_PER_REQUEST)
+    for (const batch of batches.length > 0 ? batches : [[]]) {
+      const sent = new Map(batch.map((row) => [row.entryId, row.json]))
       let rounds = 0
       let hasMore = true
-      // The batch's rows are sent on the first round only; every further
-      // round in this batch's pull loop carries an empty change set, so the
-      // same rows are never re-posted while more of the server's backlog is
-      // still being pulled down.
-      let sent = false
 
       while (hasMore && rounds < MAX_ROUNDS_PER_RUN) {
         if (requestsUsed >= DAILY_REQUEST_CAP) {
@@ -126,78 +190,50 @@ export async function runSync(identity: Identity, baseUrl = ''): Promise<SyncOut
             message: 'Daily sync request budget reached. Sync will resume tomorrow.',
           }
         }
-        rounds += 1
 
-        const response = await fetch(`${baseUrl}/api/sync`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${identity.licenseKey}`,
-          },
-          body: JSON.stringify({
-            since,
-            changes: !sent && batch ? batch.changes : EMPTY_CHANGES,
-          }),
+        // The batch's rows go on the first round only; the rest of its rounds
+        // only drain the server's backlog, so nothing is posted twice.
+        const wire = toWire(rounds === 0 ? batch : [])
+        rounds += 1
+        const result = await exchange(identity, baseUrl, {
+          since,
+          changes: wire.changes,
+          ...(linked ? { state: { since: stateSince, rows: wire.state } } : {}),
         })
-        // Counted the instant a response arrives, win or lose: a 401 or a 500
-        // still spent one of the Worker's 100,000 daily requests.
+        // Counted win or lose: a 401 or a 500 still spent one of the Worker's
+        // 100,000 daily requests.
         requestsUsed += 1
 
-        if (response.status === 401) {
-          await persist({ lastError: 'The mirror rejected this Hunter License Key.' })
-          return {
-            ok: false,
-            pushed,
-            pulled,
-            seq: since,
-            message: 'The mirror rejected this Hunter License Key.',
-          }
-        }
-        if (response.status === 429) {
-          await persist({ lastError: 'Rate limited by the mirror.' })
-          return { ok: false, pushed, pulled, seq: since, message: 'Rate limited. Will retry later.' }
-        }
-        if (!response.ok) {
-          await persist({ lastError: `Mirror returned ${response.status}.` })
-          return {
-            ok: false,
-            pushed,
-            pulled,
-            seq: since,
-            message: `The mirror returned ${response.status}.`,
-          }
+        if (!result.ok) {
+          await persist({ lastError: result.lastError })
+          return { ok: false, pushed, pulled, seq: since, message: result.message }
         }
 
-        const parsed = SyncResponseSchema.safeParse(await response.json())
-        if (!parsed.success) {
-          await persist({ lastError: 'Unreadable response from the mirror.' })
-          return {
-            ok: false,
-            pushed,
-            pulled,
-            seq: since,
-            message: 'The mirror sent something unreadable.',
-          }
-        }
-
-        const applied = await applyRemoteRows(parsed.data.rows)
+        const { data } = result
+        const applied = await applyRemoteRows(data.rows)
         pulled += applied.sessions + applied.sets + applied.bodyMetrics
-        since = Math.max(since, parsed.data.seq)
-        hasMore = parsed.data.hasMore
+        since = Math.max(since, data.seq)
+        hasMore = data.hasMore
+
+        if (data.state) {
+          pulled += await applyRemoteState(data.state.rows as RemoteStateRow[], sent)
+          stateSince = Math.max(stateSince, data.state.seq)
+          hasMore ||= data.state.hasMore
+        }
 
         // Only clear the outbox once the server has taken the rows, and only
         // once per batch: `pushed` counts what this device actually handed
         // over, not the server's per-round echo of it.
-        if (!sent && batch) {
-          await clearOutboxEntries(batch.entryIds)
-          pushed += batch.entryIds.length
-          sent = true
+        if (rounds === 1 && batch.length > 0) {
+          await clearOutboxEntries(batch)
+          pushed += batch.length
         }
       }
     }
 
     await persist({
       lastServerSeq: since,
+      lastStateSeq: stateSince,
       lastSyncedAt: Date.now(),
       hunterId: identity.hunterId,
       lastError: null,
@@ -211,53 +247,52 @@ export async function runSync(identity: Identity, baseUrl = ''): Promise<SyncOut
   }
 }
 
-/** A row on the wire: the id the Worker indexes by, and the row pre-serialised
- *  by the client. The Worker stores `json` verbatim and never parses it. */
-interface WireRow {
-  id: string
-  json: string
-}
-
-interface Batch {
-  entryIds: string[]
-  changes: {
-    sessions: WireRow[]
-    sets: WireRow[]
-    bodyMetrics: WireRow[]
-  }
+export interface DownloadedAccount {
+  log: SyncResponse['rows']
+  state: RemoteStateRow[]
+  lastServerSeq: number
+  lastStateSeq: number
 }
 
 /**
- * Splits the outbox into request-sized batches, keeping each row paired with
- * the outbox entry that will be cleared once it lands.
+ * Downloads everything the mirror holds for a hunter, without touching this
+ * device. The caller stores it in one go, so a dropped connection half-way
+ * through costs a retry and nothing else.
  */
-function buildBatches(pending: Awaited<ReturnType<typeof collectPendingRows>>): Batch[] {
-  const items: { entryId: string; kind: 'sessions' | 'sets' | 'bodyMetrics'; row: WireRow }[] = [
-    ...pending.sessions.map((row) => ({
-      entryId: `sessions:${row.id}`,
-      kind: 'sessions' as const,
-      row: { id: row.id, json: JSON.stringify(row) },
-    })),
-    ...pending.sets.map((row) => ({
-      entryId: `sets:${row.id}`,
-      kind: 'sets' as const,
-      row: { id: row.id, json: JSON.stringify(row) },
-    })),
-    ...pending.bodyMetrics.map((row) => ({
-      entryId: `bodyMetrics:${row.id}`,
-      kind: 'bodyMetrics' as const,
-      row: { id: row.id, json: JSON.stringify(row) },
-    })),
-  ]
-
-  return chunk(items, MAX_ROWS_PER_REQUEST).map((group) => {
-    const batch: Batch = {
-      entryIds: group.map((item) => item.entryId),
-      changes: { sessions: [], sets: [], bodyMetrics: [] },
+export async function downloadAccount(
+  identity: Identity,
+  baseUrl = '',
+): Promise<{ ok: true; account: DownloadedAccount } | { ok: false; message: string }> {
+  const account: DownloadedAccount = {
+    log: { sessions: [], sets: [], bodyMetrics: [] },
+    state: [],
+    lastServerSeq: 0,
+    lastStateSeq: 0,
+  }
+  const empty = toWire([])
+  try {
+    for (let hasMore = true; hasMore; ) {
+      const result = await exchange(identity, baseUrl, {
+        since: account.lastServerSeq,
+        changes: empty.changes,
+        state: { since: account.lastStateSeq, rows: [] },
+      })
+      if (!result.ok) return { ok: false, message: result.message }
+      const { data } = result
+      account.log.sessions.push(...data.rows.sessions)
+      account.log.sets.push(...data.rows.sets)
+      account.log.bodyMetrics.push(...data.rows.bodyMetrics)
+      account.state.push(...((data.state?.rows ?? []) as RemoteStateRow[]))
+      hasMore =
+        (data.hasMore && data.seq > account.lastServerSeq) ||
+        (data.state !== undefined && data.state.hasMore && data.state.seq > account.lastStateSeq)
+      account.lastServerSeq = data.seq
+      account.lastStateSeq = data.state?.seq ?? 0
     }
-    for (const item of group) batch.changes[item.kind].push(item.row)
-    return batch
-  })
+    return { ok: true, account }
+  } catch {
+    return { ok: false, message: 'Could not reach the server. Check your connection and try again.' }
+  }
 }
 
 /** Deletes the mirror's copy. The device keeps its own log either way. */
@@ -267,7 +302,7 @@ export async function forgetMirror(identity: Identity, baseUrl = ''): Promise<bo
       method: 'POST',
       headers: { Authorization: `Bearer ${identity.licenseKey}` },
     })
-    if (response.ok) await saveSyncState({ lastServerSeq: 0, lastSyncedAt: null, lastError: null })
+    if (response.ok) await saveSyncState({ lastServerSeq: 0, lastStateSeq: 0, lastSyncedAt: null, lastError: null, accountLinked: false })
     return response.ok
   } catch {
     return false

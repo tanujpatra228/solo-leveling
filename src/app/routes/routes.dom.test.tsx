@@ -428,12 +428,12 @@ describe('the swap sheet (commit 6b2b0eb, rule 14)', () => {
 })
 
 describe('QR scanning on /link (m6-plan commit 5, rule 14)', () => {
-  it('opens the scanner from Scan a key and degrades to a message with no camera, rather than crashing', async () => {
+  it('opens the scanner from Scan a code and degrades to a message with no camera, rather than crashing', async () => {
     await awaken()
 
     const { container, unmount } = await mountInteractive('/link')
     const scanButton = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Scan a key',
+      (b) => b.textContent?.trim() === 'Scan a code',
     )
     await click(scanButton)
 

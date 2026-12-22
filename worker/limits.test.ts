@@ -17,6 +17,7 @@ import {
   MAX_ROWS_PER_REQUEST,
   MAX_ROWS_RETURNED,
   MAX_SUBSCRIPTIONS_PER_RUN,
+  PARAMS_PER_REPLACED_ROW,
   PARAMS_PER_ROW,
   ROWS_PER_STATEMENT,
   WORKER_MAX_SUBREQUESTS,
@@ -26,12 +27,15 @@ describe('worker/limits.ts stays under documented Cloudflare limits', () => {
   it('bound parameters per insert statement', () => {
     expect(ROWS_PER_STATEMENT * PARAMS_PER_ROW).toBeLessThanOrEqual(100)
     expect(ROWS_PER_STATEMENT * PARAMS_PER_ROW).toBeLessThanOrEqual(D1_MAX_BOUND_PARAMS)
+    expect(ROWS_PER_STATEMENT * PARAMS_PER_REPLACED_ROW + 1).toBeLessThanOrEqual(D1_MAX_BOUND_PARAMS)
   })
 
   it('D1 statements per /api/sync invocation', () => {
-    // 1 rate-limit upsert + 1 hunter upsert + N inserts + 1 select.
-    const inserts = Math.ceil(MAX_ROWS_PER_REQUEST / ROWS_PER_STATEMENT)
-    const total = inserts + 3
+    // 1 rate-limit upsert + 1 hunter upsert + 2 selects, plus a delete and an
+    // insert per chunk. Log and account rows chunk separately, so a request
+    // split between them can need one chunk more than either alone.
+    const chunks = Math.ceil(MAX_ROWS_PER_REQUEST / ROWS_PER_STATEMENT) + 1
+    const total = chunks * 2 + 4
     expect(total).toBeLessThanOrEqual(50)
     expect(total).toBeLessThanOrEqual(D1_MAX_QUERIES_PER_INVOCATION)
   })
