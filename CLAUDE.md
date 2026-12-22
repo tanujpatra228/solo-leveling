@@ -17,7 +17,7 @@ The limits that change how code gets written:
 | Worker CPU | **10 ms per invocation** | No progression maths, no bcrypt/argon2, no big JSON transforms server-side. Design target 3 ms. |
 | Worker requests | 100,000/day | Static assets are served by the `ASSETS` binding and cost nothing. Only `/api/*` runs the Worker (`run_worker_first`). Keep it that way. |
 | D1 bound parameters | **100 per query** | We batch **16 rows per statement (80 params)**. Do not raise it. |
-| D1 subrequests | 50 per invocation | Our cap is 16 queries per request. Bound every page size. |
+| D1 subrequests | 50 per invocation | Our cap is 32 queries per request. Bound every page size. |
 | D1 rows read | Counts rows *scanned*, not returned | Every query filters on an indexed column. An unindexed filter over 5,000 rows bills 5,000. |
 | Isolate memory | 128 MB, shared across concurrent requests | Never buffer more than 64 KB. Stream instead. |
 

@@ -27,6 +27,11 @@ export const MAX_ROWS_PER_REQUEST = 200
 export const ROWS_PER_STATEMENT = 16
 /** Bound parameters per row: hunter_id, kind, row_id, payload, created_at. */
 export const PARAMS_PER_ROW = 5
+/** Bound parameters per row when replacing: kind, row_id, and the version or
+ *  payload it is compared with. The hunter id is bound once per statement. */
+export const PARAMS_PER_REPLACED_ROW = 3
+/** How long a transfer QR works for, and it works once. */
+export const TRANSFER_TTL_MS = 10 * 60_000
 /** A stored row's JSON payload, in bytes. An abuse ceiling, not an expected size. */
 export const MAX_PAYLOAD_BYTES = 4096
 /** Rows returned from one pull. Matches the request cap, so both directions

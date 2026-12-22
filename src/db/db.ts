@@ -6,6 +6,8 @@
  * Components call the repository.
  */
 import Dexie, { type EntityTable } from 'dexie'
+import * as z from 'zod'
+import { DayKeySchema, StatBlockSchema } from '../domain/types'
 import type {
   BodyMetric,
   Exercise,
@@ -17,9 +19,33 @@ import type {
   SetLog,
   Settings,
   Shadow,
-  StatBlock,
   Title,
 } from '../domain/types'
+
+/**
+ * The tables that make up an account besides the append-only log. Their rows
+ * change in place, so they travel with a version rather than as log entries.
+ * Routines are absent: every device derives them from the profile's equipment.
+ */
+export const ACCOUNT_TABLES = [
+  'profile',
+  'settings',
+  'progress',
+  'allocation',
+  'quests',
+  'shadows',
+  'titles',
+  'absences',
+] as const
+export type AccountTable = (typeof ACCOUNT_TABLES)[number]
+
+/** The version of an account row this device last saw. `FORCE_VERSION` means replace whatever is there. */
+export interface StateVersion {
+  /** `table:rowId`, the same id the outbox uses. */
+  id: string
+  seq: number
+}
+export const FORCE_VERSION = -1
 
 /**
  * Rows waiting to be pushed to the mirror. Kept as a separate table rather than
@@ -28,7 +54,7 @@ import type {
  */
 export interface OutboxEntry {
   id: string
-  table: 'sessions' | 'sets' | 'bodyMetrics'
+  table: 'sessions' | 'sets' | 'bodyMetrics' | AccountTable
   rowId: string
   createdAt: number
 }
@@ -58,42 +84,51 @@ export interface SyncState {
    *  `requestsDayKey` no longer matches today. */
   requestsToday: number
   requestsDayKey: string
+  /** The highest account-state sequence received. Its own cursor, its own table. */
+  lastStateSeq?: number
+  /** This device shares its whole account, not only the log. Set by showing or using a transfer QR. */
+  accountLinked?: boolean
+  /** The log was re-sent once, to correct sessions an older version mirrored before they ended. */
+  logResent?: boolean
 }
 
 /** Stat points the hunter has assigned by hand. One row, id `state`. */
-export interface Allocation {
-  id: 'state'
-  allocated: StatBlock
-  updatedAt: number
-}
+export const AllocationSchema = z.object({
+  id: z.literal('state'),
+  allocated: StatBlockSchema,
+  updatedAt: z.number(),
+})
+export type Allocation = z.infer<typeof AllocationSchema>
 
 /** Days the hunter declared as illness or travel, for the forgiveness rules. */
-export interface DeclaredAbsence {
-  dayKey: string
-  reason: 'illness' | 'travel'
-  declaredAt: number
-}
+export const DeclaredAbsenceSchema = z.object({
+  dayKey: DayKeySchema,
+  reason: z.enum(['illness', 'travel']),
+  declaredAt: z.number(),
+})
+export type DeclaredAbsence = z.infer<typeof DeclaredAbsenceSchema>
 
 /** Progress through the Demon Castle and other one-off counters. */
-export interface Progress {
-  id: 'state'
-  towerFloorCleared: number
-  gatesCleared: number
-  redGatesCleared: number
-  dailyQuestsCompleted: number
-  gold: number
-  restTokens: number
-  restTokensMonth: string
-  lastDeloadDayKey: string | null
-  trainingStartDayKey: string | null
+export const ProgressSchema = z.object({
+  id: z.literal('state'),
+  towerFloorCleared: z.number(),
+  gatesCleared: z.number(),
+  redGatesCleared: z.number(),
+  dailyQuestsCompleted: z.number(),
+  gold: z.number(),
+  restTokens: z.number(),
+  restTokensMonth: z.string(),
+  lastDeloadDayKey: z.string().nullable(),
+  trainingStartDayKey: z.string().nullable(),
   /** When the first-launch Double Dungeon sequence was seen, by completion or
    *  skip — both count. `null` means it has never run. */
-  doubleDungeonSeenAt: number | null
+  doubleDungeonSeenAt: z.number().nullable().default(null),
   /** When the bodyweightFactor tonnage correction was announced. `null` means
    *  it has never shown — see commit 5ce8d44. */
-  bodyweightFactorAnnouncedAt: number | null
-  updatedAt: number
-}
+  bodyweightFactorAnnouncedAt: z.number().nullable().default(null),
+  updatedAt: z.number(),
+})
+export type Progress = z.infer<typeof ProgressSchema>
 
 export class SystemDatabase extends Dexie {
   exercises!: EntityTable<Exercise, 'id'>
@@ -113,6 +148,7 @@ export class SystemDatabase extends Dexie {
   outbox!: EntityTable<OutboxEntry, 'id'>
   syncState!: EntityTable<SyncState, 'id'>
   identity!: EntityTable<StoredIdentity, 'id'>
+  stateVersions!: EntityTable<StateVersion, 'id'>
 
   constructor(name = 'solo-leveling-system') {
     super(name)
@@ -146,6 +182,8 @@ export class SystemDatabase extends Dexie {
     this.version(2).stores({
       sets: 'id, sessionId, exerciseId, [exerciseId+completedAt], completedAt, substitutedFor',
     })
+
+    this.version(3).stores({ stateVersions: 'id' })
   }
 }
 

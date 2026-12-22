@@ -45,8 +45,9 @@ import {
 } from '../domain/gates'
 import { addDaysToKey, dayOfWeekForKey, rollingWindow, toDayKey } from '../domain/time'
 import { titleById } from '../domain/titles'
-import { forgetMirror as forgetMirrorOnServer, runSync } from '../sync/client'
-import { identityFromLicenseKey, parsePairingPayload } from '../sync/identity'
+import { downloadAccount, forgetMirror as forgetMirrorOnServer, runSync, whileNotSyncing } from '../sync/client'
+import { identityFromLicenseKey } from '../sync/identity'
+import { claimTransfer, createTransfer, parsePairing, transferUrl, type PairingRequest } from '../sync/transfer'
 import type { Identity } from '../sync/identity'
 import type {
   BodyFatSource,
@@ -362,14 +363,16 @@ export interface AppState extends LoadedData {
    * on the License Key screen. Returns whether the server confirmed it.
    */
   forgetMirror: () => Promise<boolean>
-  /**
-   * Adopts a Hunter Secret scanned from another device's License Key QR
-   * (M6 commit 5), replacing this device's own identity. The training log
-   * already on this device is untouched — it is not wiped, and once sync
-   * runs it becomes part of the paired hunter's mirrored history alongside
-   * it, which is the point of pairing two devices to one hunter.
-   */
-  pairWithScannedKey: (rawPayload: string) => Promise<{ ok: boolean; message: string }>
+  /** A scanned transfer QR waiting to be acted on. While set, the restore screen covers the app. */
+  pairingRequest: PairingRequest | null
+  /** Takes a scanned QR or an opened link. False when it is not one of ours. */
+  requestPairing: (raw: string) => boolean
+  /** Leaves this device as it is and forgets the scanned code. */
+  dismissPairing: () => void
+  /** Turns this device into the scanned account. Nothing here changes unless all of it arrived. */
+  restoreAccount: (request: PairingRequest) => Promise<{ ok: true } | { ok: false; message: string }>
+  /** Uploads this device's whole account, then makes the one-time link that opens it elsewhere. */
+  startTransfer: () => Promise<{ ok: true; url: string; expiresAt: number } | { ok: false; message: string }>
 }
 
 function messageId(): string {
@@ -507,6 +510,7 @@ function createSyncController(get: () => AppState, set: (patch: Partial<AppState
         const outcome = await runSync(identity)
         if (outcome.ok) {
           failureStreak = 0
+          if (outcome.pulled > 0) await get().refresh()
           set({ syncStatus: 'ok', lastSyncedAt: Date.now() })
           return
         }
@@ -532,6 +536,9 @@ function createSyncController(get: () => AppState, set: (patch: Partial<AppState
 
   return () => run(false)
 }
+
+/** The account behind the code last claimed, kept for a retry. Never in the store: it is a credential. */
+let claimed: { request: PairingRequest; identity: Identity } | null = null
 
 export const useApp = create<AppState>((set, get) => ({
   syncNow: createSyncController(get, set),
@@ -592,6 +599,7 @@ export const useApp = create<AppState>((set, get) => ({
   targetsByExerciseId: {},
   syncStatus: 'idle',
   lastSyncedAt: null,
+  pairingRequest: null,
 
   pushMessage(message) {
     set((state) => ({ messages: [...state.messages, { ...message, id: messageId() }] }))
@@ -1557,29 +1565,68 @@ export const useApp = create<AppState>((set, get) => ({
     return ok
   },
 
-  async pairWithScannedKey(rawPayload) {
-    const key = parsePairingPayload(rawPayload)
-    if (!key) return { ok: false, message: 'That QR code is not a Hunter License Key.' }
+  requestPairing(raw) {
+    const pairingRequest = parsePairing(raw)
+    if (pairingRequest) set({ pairingRequest })
+    return pairingRequest !== null
+  },
 
-    const identity = await identityFromLicenseKey(key)
-    if (!identity) return { ok: false, message: 'That key is not formatted correctly.' }
+  dismissPairing() {
+    set({ pairingRequest: null })
+  },
 
-    await repo.adoptIdentity(identity.secret)
-    // The old cursor belongs to whichever hunter this device synced as
-    // before. Scoped to a hunter that no longer applies, it would make the
-    // first sync under the new identity skip rows this device has never
-    // actually seen.
-    await repo.saveSyncState({
-      lastServerSeq: 0,
-      lastSyncedAt: null,
-      hunterId: identity.hunterId,
-      lastError: null,
-    })
-    set({ identity, lastSyncedAt: null, syncStatus: 'idle' })
-    return {
-      ok: true,
-      message: 'Paired. Turn sync on to bring this hunter’s mirrored history to this device.',
+  async restoreAccount(request) {
+    // A code opens once. If the download after it fails, trying again must not
+    // need a new one.
+    if (claimed?.request !== request) {
+      if (request.kind === 'code') {
+        const claim = await claimTransfer(request.code)
+        if (!claim.ok) return claim
+        claimed = { request, identity: claim.identity }
+      } else {
+        const identity = await identityFromLicenseKey(request.key)
+        if (!identity) return { ok: false, message: 'That key is not formatted correctly.' }
+        claimed = { request, identity }
+      }
     }
+    const { identity } = claimed
+
+    const syncState = await repo.getSyncState()
+    if (identity.hunterId === get().identity?.hunterId && syncState.accountLinked) return { ok: true }
+
+    const download = await downloadAccount(identity)
+    if (!download.ok) return download
+    const { account } = download
+    if (account.state.length === 0 && account.log.sessions.length === 0 && account.log.bodyMetrics.length === 0) {
+      return {
+        ok: false,
+        message:
+          'There is nothing saved for this account yet. On your other phone, update the app, open Link and tap “Move to another phone”, then scan the new code.',
+      }
+    }
+    // A sync still finishing for the previous hunter would write its cursors
+    // over the new ones.
+    await whileNotSyncing(() => repo.adoptAccount({ identity, ...account }))
+    set({ identity })
+    return { ok: true }
+  },
+
+  async startTransfer() {
+    const identity = get().identity
+    if (!identity || !navigator.onLine) {
+      return { ok: false, message: 'You are offline. Connect to the internet and try again.' }
+    }
+    if (!get().settings.syncEnabled) await get().updateSettings({ syncEnabled: true })
+    if (!(await repo.getSyncState()).accountLinked) await repo.shareWholeAccount()
+
+    const outcome = await runSync(identity)
+    if (outcome.pulled > 0) await get().refresh()
+    if (!outcome.ok) return { ok: false, message: outcome.message ?? 'Could not upload your account. Try again.' }
+    set({ syncStatus: 'ok', lastSyncedAt: Date.now() })
+
+    const transfer = await createTransfer(identity)
+    if (!transfer.ok) return transfer
+    return { ok: true, url: transferUrl(window.location.origin, transfer.code), expiresAt: transfer.expiresAt }
   },
 }))
 

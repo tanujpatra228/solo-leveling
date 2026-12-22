@@ -132,13 +132,3 @@ export async function identityFromLicenseKey(key: string): Promise<Identity | nu
   if (!secret) return null
   return identityFromSecret(secret)
 }
-
-/** What the QR code on the first device contains. */
-export function pairingPayload(licenseKey: string): string {
-  return `hunter-license:${licenseKey}`
-}
-
-export function parsePairingPayload(payload: string): string | null {
-  const match = /^hunter-license:([0-9A-Za-z-]+)$/.exec(payload.trim())
-  return match ? match[1]! : null
-}
